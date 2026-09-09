@@ -263,7 +263,8 @@ async def test_add_to_contact_group():
         assert "POST" == request.method
         assert "/v1/contactGroups/grp1/members:modify" in request.url.path
         body = json.loads(request.content)
-        assert body["resourceNamesToModify"] == ["people/c1", "people/c2"]
+        assert body["resourceNamesToAdd"] == ["people/c1", "people/c2"]
+        assert body["resourceNamesToRemove"] == []
         return _json_response({"notFoundResourceNames": []})
 
     client = await _build_client(handler)
@@ -278,6 +279,9 @@ async def test_remove_from_contact_group():
     async def handler(request: httpx.Request) -> httpx.Response:
         assert "POST" == request.method
         assert "/members:modify" in request.url.path
+        body = json.loads(request.content)
+        assert body["resourceNamesToRemove"] == ["people/c1"]
+        assert body["resourceNamesToAdd"] == []
         return _json_response({"notFoundResourceNames": ["people/c2"]})
 
     client = await _build_client(handler)

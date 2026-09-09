@@ -472,3 +472,81 @@ async def test_list_files_page_size_clamped():
 
     client = await _build_client(handler)
     await client.list_files("tok", page_size=5000)
+
+
+# ── Tests: retry logic ───────────────────────────────────────────────────────
+
+@pytest.mark.anyio
+async def test_retry_on_500_then_success():
+    call_count = 0
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal call_count
+        call_count += 1
+        if call_count == 1:
+            return _json_response(
+                {"error": {"code": 500, "message": "Internal error"}},
+                status_code=500,
+            )
+        return _json_response({"files": [{"id": "1"}]})
+
+    client = await _build_client(handler)
+    result = await client.list_files("tok")
+    assert call_count == 2
+    assert result["files"][0]["id"] == "1"
+
+
+@pytest.mark.anyio
+async def test_retry_on_429_with_retry_after():
+    call_count = 0
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal call_count
+        call_count += 1
+        if call_count == 1:
+            return httpx.Response(
+                429, content=b'{"error": {"message": "rate limit"}}',
+                headers={"Retry-After": "0.01", "Content-Type": "application/json"},
+            )
+        return _json_response({"files": []})
+
+    client = await _build_client(handler)
+    result = await client.list_files("tok")
+    assert call_count == 2
+
+
+@pytest.mark.anyio
+async def test_retry_exhausted_raises():
+    call_count = 0
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal call_count
+        call_count += 1
+        return _json_response(
+            {"error": {"code": 503, "message": "Service unavailable"}},
+            status_code=503,
+        )
+
+    client = await _build_client(handler)
+    with pytest.raises(GoogleAPIError) as exc_info:
+        await client.list_files("tok")
+    assert exc_info.value.status_code == 503
+    assert call_count == 4  # initial + 3 retries (default)
+
+
+@pytest.mark.anyio
+async def test_no_retry_on_400():
+    call_count = 0
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal call_count
+        call_count += 1
+        return _json_response(
+            {"error": {"code": 400, "message": "Bad request"}},
+            status_code=400,
+        )
+
+    client = await _build_client(handler)
+    with pytest.raises(GoogleAPIError):
+        await client.list_files("tok")
+    assert call_count == 1  # no retry on 400

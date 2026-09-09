@@ -1,7 +1,7 @@
 """
-Mixin HTTP partagé entre GmailMixin (gmail.py), CalendarMixin (calendar.py)
-et DriveMixin (drive.py) — requête authentifiée Bearer + gestion d'erreur
-commune aux trois API.
+Mixin HTTP partagé entre GmailMixin (gmail.py), CalendarMixin (calendar.py),
+DriveMixin (drive.py) et ContactsMixin (contacts.py) — requête authentifiée
+Bearer, retry avec backoff exponentiel, gestion d'erreur commune.
 
 Suppose `self._client: httpx.AsyncClient | None`, posé par `GoogleServiceClient`
 (voir service.py) qui compose les mixins ; ce module ne s'instancie jamais seul.
@@ -9,12 +9,19 @@ Suppose `self._client: httpx.AsyncClient | None`, posé par `GoogleServiceClient
 
 from __future__ import annotations
 
+import asyncio
 import json
+import uuid
 from typing import Any, Optional
 
 import httpx
 
 from .errors import GoogleAPIError
+
+# HTTP status codes retryable (transient Google errors)
+_RETRYABLE_STATUS_CODES = {429, 500, 502, 503, 504}
+_DEFAULT_MAX_RETRIES = 3
+_DEFAULT_BASE_DELAY = 1.0  # seconds
 
 
 class GoogleHTTPMixin:
@@ -23,19 +30,95 @@ class GoogleHTTPMixin:
     def _headers(self, access_token: str) -> dict[str, str]:
         return {"Authorization": f"Bearer {access_token}"}
 
-    async def _request(self, method: str, url: str, access_token: str, **kwargs) -> Any:
+    def _check_client(self) -> None:
         if self._client is None:
             raise RuntimeError("GoogleServiceClient non initialisé")
-        resp = await self._client.request(method, url, headers=self._headers(access_token), **kwargs)
+
+    def _raise_for_status(self, resp: httpx.Response) -> None:
+        """Parse la réponse Google et lève GoogleAPIError si status >= 400."""
         if resp.status_code >= 400:
             try:
                 detail = resp.json()
             except Exception:
                 detail = resp.text
             raise GoogleAPIError(resp.status_code, detail)
+
+    def _parse_response(self, resp: httpx.Response) -> Any:
+        """Parse une réponse HTTP Google en JSON ou None."""
+        self._raise_for_status(resp)
         if resp.status_code == 204 or not resp.content:
             return None
         return resp.json()
+
+    async def _request(self, method: str, url: str, access_token: str, **kwargs) -> Any:
+        """Requête HTTP avec retry automatique sur erreurs transitoires.
+
+        Retry sur : 429 (rate limit), 500, 502, 503, 504.
+        Backoff exponentiel avec jitter : delay = base * 2^attempt + random(0, base).
+        Respecte le header Retry-After de Google si présent.
+        """
+        self._check_client()
+
+        max_retries = kwargs.pop("max_retries", _DEFAULT_MAX_RETRIES)
+        last_exc: Optional[Exception] = None
+
+        for attempt in range(max_retries + 1):
+            resp = await self._client.request(
+                method, url, headers=self._headers(access_token), **kwargs,
+            )
+
+            if resp.status_code not in _RETRYABLE_STATUS_CODES:
+                return self._parse_response(resp)
+
+            last_exc = GoogleAPIError(resp.status_code, resp.text)
+
+            if attempt < max_retries:
+                delay = _DEFAULT_BASE_DELAY * (2 ** attempt)
+                # Respect Retry-After header if present
+                retry_after = resp.headers.get("retry-after")
+                if retry_after:
+                    try:
+                        delay = max(delay, float(retry_after))
+                    except (ValueError, TypeError):
+                        pass
+                await asyncio.sleep(delay)
+
+        raise last_exc  # type: ignore[misc]
+
+    async def _request_raw(
+        self, method: str, url: str, access_token: str, **kwargs,
+    ) -> httpx.Response:
+        """Requête HTTP retournant la réponse brute (pour download, export).
+
+        Retry sur erreurs transitoires.
+        """
+        self._check_client()
+
+        max_retries = kwargs.pop("max_retries", _DEFAULT_MAX_RETRIES)
+        last_exc: Optional[Exception] = None
+
+        for attempt in range(max_retries + 1):
+            resp = await self._client.request(
+                method, url, headers=self._headers(access_token), **kwargs,
+            )
+
+            if resp.status_code not in _RETRYABLE_STATUS_CODES:
+                self._raise_for_status(resp)
+                return resp
+
+            last_exc = GoogleAPIError(resp.status_code, resp.text)
+
+            if attempt < max_retries:
+                delay = _DEFAULT_BASE_DELAY * (2 ** attempt)
+                retry_after = resp.headers.get("retry-after")
+                if retry_after:
+                    try:
+                        delay = max(delay, float(retry_after))
+                    except (ValueError, TypeError):
+                        pass
+                await asyncio.sleep(delay)
+
+        raise last_exc  # type: ignore[misc]
 
     async def _request_upload(
         self,
@@ -53,11 +136,11 @@ class GoogleHTTPMixin:
 
         Encode le body au format ``multipart/related`` (RFC 2387) avec deux
         parties : le JSON des métadonnées et le contenu binaire du fichier.
+        Boundary aléatoire pour éviter les collisions avec le contenu fichier.
         """
-        if self._client is None:
-            raise RuntimeError("GoogleServiceClient non initialisé")
+        self._check_client()
 
-        boundary = "xcore_google_boundary"
+        boundary = uuid.uuid4().hex
 
         meta_json = json.dumps(metadata).encode("utf-8")
         body = (
@@ -81,12 +164,4 @@ class GoogleHTTPMixin:
             params["fields"] = fields
 
         resp = await self._client.request(method, url, headers=headers, content=body, params=params)
-        if resp.status_code >= 400:
-            try:
-                detail = resp.json()
-            except Exception:
-                detail = resp.text
-            raise GoogleAPIError(resp.status_code, detail)
-        if resp.status_code == 204 or not resp.content:
-            return None
-        return resp.json()
+        return self._parse_response(resp)

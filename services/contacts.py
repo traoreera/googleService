@@ -273,7 +273,8 @@ class ContactsMixin(GoogleHTTPMixin):
             contact_resource_names: liste de ``"people/c123..."``.
         """
         body = {
-            "resourceNamesToModify": contact_resource_names,
+            "resourceNamesToAdd": contact_resource_names,
+            "resourceNamesToRemove": [],
         }
         return await self._request(
             "POST",
@@ -294,7 +295,8 @@ class ContactsMixin(GoogleHTTPMixin):
             contact_resource_names: liste de ``"people/c123..."``.
         """
         body = {
-            "resourceNamesToModify": contact_resource_names,
+            "resourceNamesToAdd": [],
+            "resourceNamesToRemove": contact_resource_names,
         }
         return await self._request(
             "POST",

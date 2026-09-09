@@ -167,7 +167,9 @@ class DriveMixin(GoogleHTTPMixin):
         params: dict[str, str] = {}
         if fields:
             params["fields"] = fields
-        if add_parents:
+        if parent_id and not add_parents:
+            params["addParents"] = parent_id
+        elif add_parents:
             params["addParents"] = ",".join(add_parents)
         if remove_parents:
             params["removeParents"] = ",".join(remove_parents)
@@ -243,25 +245,13 @@ class DriveMixin(GoogleHTTPMixin):
         Returns:
             Octets bruts du fichier.
         """
-        if self._client is None:
-            raise RuntimeError("GoogleServiceClient non initialisé")
-
-        resp = await self._client.request(
-            "GET",
-            f"{_DRIVE_BASE_URL}/files/{file_id}",
-            headers=self._headers(access_token),
+        resp = await self._request_raw(
+            "GET", f"{_DRIVE_BASE_URL}/files/{file_id}", access_token,
             params={
                 "alt": "media",
                 "supportsAllDrives": str(supports_all_drives).lower(),
             },
         )
-        if resp.status_code >= 400:
-            try:
-                detail = resp.json()
-            except Exception:
-                detail = resp.text
-            from ..errors import GoogleAPIError
-            raise GoogleAPIError(resp.status_code, detail)
         return resp.content
 
     async def export_file(
@@ -282,25 +272,13 @@ class DriveMixin(GoogleHTTPMixin):
         Returns:
             Contenu exporté en octets.
         """
-        if self._client is None:
-            raise RuntimeError("GoogleServiceClient non initialisé")
-
-        resp = await self._client.request(
-            "GET",
-            f"{_DRIVE_BASE_URL}/files/{file_id}/export",
-            headers=self._headers(access_token),
+        resp = await self._request_raw(
+            "GET", f"{_DRIVE_BASE_URL}/files/{file_id}/export", access_token,
             params={
                 "mimeType": mime_type,
                 "supportsAllDrives": str(supports_all_drives).lower(),
             },
         )
-        if resp.status_code >= 400:
-            try:
-                detail = resp.json()
-            except Exception:
-                detail = resp.text
-            from ..errors import GoogleAPIError
-            raise GoogleAPIError(resp.status_code, detail)
         return resp.content
 
     async def trash_file(
