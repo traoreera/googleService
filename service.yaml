@@ -1,5 +1,5 @@
 name: googleService
-version: "1.2.0"
+version: "2.0.0"
 entry_class: service:GoogleServiceClient
 description: >
   Extension XCore d'accès Gmail, Google Calendar, Google Drive et Google

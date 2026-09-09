@@ -1,9 +1,9 @@
 """
 Tests du GmailMixin — mock complet de l'API Gmail v1.
 
-Couvre messages (send/list/get/trash/untrash/delete/modify/attachment),
-threads (list/get/trash/modify), labels (list/get/create/update/delete),
-drafts (list/get/create/update/send/delete) et profil.
+Couvre messages (send/list/get/trash/untrash/delete/modify/attachment/batch),
+threads (list/get/trash/untrash/delete/modify), labels (list/get/create/update/delete),
+drafts (list/get/create/update/send/delete), profil, watch/stop, history.
 Aucun appel réseau réel.
 """
 
@@ -459,3 +459,214 @@ async def test_gmail_not_initialized():
     client = GoogleServiceClient(config={"timeout": 5})
     with pytest.raises(RuntimeError, match="non initialisé"):
         await client.list_messages("tok")
+
+
+# ── Tests: attachments ───────────────────────────────────────────────────────
+
+def test_build_mime_message_with_attachment():
+    att_content = b"\x89PNG\r\n\x1a\nfake_png_data"
+    raw = _build_mime_message(
+        "to@test.com", "Avec PJ",
+        body_text="Voir pièce jointe",
+        attachments=[{"filename": "image.png", "content": att_content, "mime_type": "image/png"}],
+    )
+    decoded = base64.urlsafe_b64decode(raw).decode(errors="replace")
+    assert "Voir pièce jointe" in decoded
+    assert "image.png" in decoded
+
+
+def test_build_mime_message_auto_detect_mime():
+    att_content = b"%PDF-1.4 fake"
+    raw = _build_mime_message(
+        "to@test.com", "PDF",
+        body_text="Voici le PDF",
+        attachments=[{"filename": "doc.pdf", "content": att_content}],
+    )
+    decoded = base64.urlsafe_b64decode(raw).decode(errors="replace")
+    assert "application/pdf" in decoded
+
+
+@pytest.mark.anyio
+async def test_send_email_with_attachments():
+    async def handler(request: httpx.Request) -> httpx.Response:
+        assert "POST" == request.method
+        body = json.loads(request.content)
+        raw_decoded = base64.urlsafe_b64decode(body["raw"]).decode(errors="replace")
+        assert "doc.pdf" in raw_decoded
+        assert "Contenu du mail" in raw_decoded
+        return _json_response({"id": "msg_att", "labelIds": ["SENT"]})
+
+    client = await _build_client(handler)
+    result = await client.send_email(
+        "tok", "to@test.com", "Avec PJ",
+        body_text="Contenu du mail",
+        attachments=[{"filename": "doc.pdf", "content": b"fake_pdf", "mime_type": "application/pdf"}],
+    )
+    assert result["id"] == "msg_att"
+
+
+# ── Tests: reply headers ─────────────────────────────────────────────────────
+
+@pytest.mark.anyio
+async def test_send_email_with_reply_headers():
+    async def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        raw_decoded = base64.urlsafe_b64decode(body["raw"]).decode(errors="replace")
+        assert "In-Reply-To" in raw_decoded
+        assert "original_msg_123" in raw_decoded
+        assert "References" in raw_decoded
+        return _json_response({"id": "msg_reply"})
+
+    client = await _build_client(handler)
+    result = await client.send_email(
+        "tok", "to@test.com", "Re: Test",
+        body_text="Réponse",
+        in_reply_to="original_msg_123",
+        references="original_msg_123",
+    )
+    assert result["id"] == "msg_reply"
+
+
+# ── Tests: batch operations ──────────────────────────────────────────────────
+
+@pytest.mark.anyio
+async def test_batch_modify_messages():
+    modified = False
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal modified
+        assert "POST" == request.method
+        assert "/messages/batchModify" in request.url.path
+        body = json.loads(request.content)
+        assert body["ids"] == ["m1", "m2", "m3"]
+        assert body["addLabelIds"] == ["STARRED"]
+        assert body["removeLabelIds"] == ["UNREAD"]
+        modified = True
+        return _empty_response(200)
+
+    client = await _build_client(handler)
+    await client.batch_modify_messages(
+        "tok", ["m1", "m2", "m3"],
+        add_label_ids=["STARRED"], remove_label_ids=["UNREAD"],
+    )
+    assert modified
+
+
+@pytest.mark.anyio
+async def test_batch_delete_messages():
+    deleted = False
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal deleted
+        assert "POST" == request.method
+        assert "/messages/batchDelete" in request.url.path
+        body = json.loads(request.content)
+        assert body["ids"] == ["m_del1", "m_del2"]
+        deleted = True
+        return _empty_response(204)
+
+    client = await _build_client(handler)
+    await client.batch_delete_messages("tok", ["m_del1", "m_del2"])
+    assert deleted
+
+
+# ── Tests: watch / stop ─────────────────────────────────────────────────────
+
+@pytest.mark.anyio
+async def test_watch_messages():
+    async def handler(request: httpx.Request) -> httpx.Response:
+        assert "POST" == request.method
+        assert "/watch" in request.url.path
+        body = json.loads(request.content)
+        assert body["topicName"] == "projects/my/topics/gmail"
+        assert "INBOX" in body["labelIds"]
+        return _json_response({"historyId": "12345", "expiration": "1700000000"})
+
+    client = await _build_client(handler)
+    result = await client.watch_messages("tok", "projects/my/topics/gmail")
+    assert result["historyId"] == "12345"
+
+
+@pytest.mark.anyio
+async def test_stop_messages():
+    stopped = False
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal stopped
+        assert "POST" == request.method
+        assert "/stop" in request.url.path
+        stopped = True
+        return _empty_response(204)
+
+    client = await _build_client(handler)
+    await client.stop_messages("tok")
+    assert stopped
+
+
+# ── Tests: history ───────────────────────────────────────────────────────────
+
+@pytest.mark.anyio
+async def test_list_history():
+    async def handler(request: httpx.Request) -> httpx.Response:
+        assert "/history" in request.url.path
+        params = dict(request.url.params)
+        assert params["startHistoryId"] == "12345"
+        assert params["labelId"] == "INBOX"
+        return _json_response({
+            "history": [{"id": "h1", "messagesAdded": [{"message": {"id": "m1"}}]}],
+            "historyId": "12350",
+        })
+
+    client = await _build_client(handler)
+    result = await client.list_history("tok", "12345", label_id="INBOX")
+    assert result["historyId"] == "12350"
+    assert len(result["history"]) == 1
+
+
+# ── Tests: thread untrash / delete ───────────────────────────────────────────
+
+@pytest.mark.anyio
+async def test_untrash_thread():
+    async def handler(request: httpx.Request) -> httpx.Response:
+        assert "/threads/thread_abc/untrash" in request.url.path
+        return _json_response({"id": "thread_abc"})
+
+    client = await _build_client(handler)
+    result = await client.untrash_thread("tok", "thread_abc")
+    assert result["id"] == "thread_abc"
+
+
+@pytest.mark.anyio
+async def test_delete_thread():
+    deleted = False
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal deleted
+        assert "DELETE" == request.method
+        assert "/threads/thread_to_delete" in request.url.path
+        deleted = True
+        return _empty_response(204)
+
+    client = await _build_client(handler)
+    await client.delete_thread("tok", "thread_to_delete")
+    assert deleted
+
+
+# ── Tests: draft with attachments ────────────────────────────────────────────
+
+@pytest.mark.anyio
+async def test_create_draft_with_attachment():
+    async def handler(request: httpx.Request) -> httpx.Response:
+        assert "POST" == request.method
+        body = json.loads(request.content)
+        raw_decoded = base64.urlsafe_b64decode(body["message"]["raw"]).decode(errors="replace")
+        assert "report.csv" in raw_decoded
+        return _json_response({"id": "draft_att"})
+
+    client = await _build_client(handler)
+    result = await client.create_draft(
+        "tok", "to@test.com", "Draft avec PJ",
+        body_text="Voir le CSV",
+        attachments=[{"filename": "report.csv", "content": b"a,b,c", "mime_type": "text/csv"}],
+    )
+    assert result["id"] == "draft_att"
