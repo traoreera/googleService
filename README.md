@@ -54,11 +54,14 @@ appels HTTP vers les API Google et gérer le cycle de vie `BaseService`
 
 ## Configuration
 
+> `xcore-agent` installe cette extension dans `extensions/googleservice/` (nom en minuscules) : le chemin
+> `module:` ci-dessous suit ce dossier. Avec un clone manuel, adaptez-le au nom de votre dossier.
+
 ```yaml
 services:
   extensions:
     google:
-      module: extensions.googleService.service:GoogleServiceClient
+      module: extensions.googleservice.service:GoogleServiceClient
       config:
         timeout: 10
 ```
@@ -105,7 +108,7 @@ Détail complet des méthodes dans [INTEGRATION.md](INTEGRATION.md).
 Toute réponse 4xx/5xx de l'API Google lève `GoogleAPIError(status_code, detail)` :
 
 ```python
-from googleService.errors import GoogleAPIError
+from extensions.googleservice.errors import GoogleAPIError
 
 try:
     await google.send_email(access_token, to="a@b.com", subject="Hi", body_text="...")
