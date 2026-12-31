@@ -6,7 +6,7 @@
 services:
   extensions:
     google:
-      module: extensions.googleService.service:GoogleServiceClient
+      module: extensions.googleservice.service:GoogleServiceClient
       config:
         timeout: 10
 ```
